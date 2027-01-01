@@ -4,7 +4,19 @@ Run Claude Code with automatic permission review in T3's built-in Claude provide
 
 ## Install
 
-Use the signed-in native Claude Code **2.1.358**. Download the archive for your machine and the matching `.sha256` file from [GitHub Releases](https://github.com/prvious/claude-auto-review/releases). If no releases are available yet, [build from source](#build-and-test-from-source).
+Use the signed-in native Claude Code **2.1.358**. To install or update on macOS or Linux, run
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/prvious/claude-auto-review/main/install.sh | sh
+```
+
+The [installer](install.sh) detects your OS and CPU, downloads the latest stable release and checks its SHA-256 checksum. On macOS it also verifies the signature. It replaces `~/.local/bin/pclaude` only after verification and prints the absolute path for T3. It needs no `sudo` and leaves your shell profile and Claude settings alone.
+
+Both macOS builds have an **ad hoc signature**. They have no Apple Developer ID or notarization, so [Gatekeeper may warn or block the first launch](https://support.apple.com/en-us/102445). The checksum lets you compare the download with the release asset. It does not establish the publisher's identity.
+
+### Manual installation
+
+Download the archive for your machine and the matching `.sha256` file from [GitHub Releases](https://github.com/prvious/claude-auto-review/releases).
 
 | System | Archive |
 | --- | --- |
@@ -12,8 +24,6 @@ Use the signed-in native Claude Code **2.1.358**. Download the archive for your 
 | macOS on Intel | `pclaude-darwin-x64.tar.gz` |
 | Linux on ARM64 | `pclaude-linux-arm64.tar.gz` |
 | Linux on x86-64 | `pclaude-linux-x64.tar.gz` |
-
-Both macOS builds have an **ad hoc signature**. They have no Apple Developer ID or notarization, so [Gatekeeper may warn or block the first launch](https://support.apple.com/en-us/102445). The checksum lets you compare the download with the release asset. It does not establish the publisher's identity.
 
 In the download directory, set `archive` to the filename from the table and run the following commands.
 

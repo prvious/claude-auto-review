@@ -10,6 +10,7 @@ on:
       - .claude-plugin/plugin.json
       - bunfig.toml
       - hooks/**
+      - install.sh
       - package.json
       - wrapper/**
 
