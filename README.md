@@ -2,9 +2,21 @@
 
 Reviews pending Claude Code tool permissions with your signed-in Claude model. It respects existing allow and deny rules and does not save new permission rules.
 
-**Using T3 Code or Claude Code 2.1.358?** [Install the standalone `pclaude` executable](WRAPPER.md) to use permission review in T3 or the native terminal. It runs without Node.js, npm or Bun. Keep your existing signed-in Claude Code installation. The plugin-only setup below can still prompt on a Team login after the reviewer records ALLOW.
-
 ## Install
+
+### pclaude for T3 Code or the terminal
+
+Keep your signed-in native Claude Code installation. Run this on macOS or Linux to install or update `pclaude`. No Node.js, npm or Bun installation is needed.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/prvious/claude-auto-review/main/install.sh | sh
+```
+
+The [installer](install.sh) verifies the latest release's SHA-256 checksum and installs to `~/.local/bin/pclaude`. In T3 Code, set **Settings → Providers → Claude → Launch settings → Command** to the printed path. See the [setup guide](WRAPPER.md) for supported versions, macOS signing details and manual installation.
+
+### Install the plugin on its own
+
+The plugin-only setup can still prompt on a Team login after the reviewer records ALLOW.
 
 Requires Claude Code 2.1.292 or newer, function-hook support, and access to the reviewer model (Sonnet unless you set the plugin's `model` option). Add this to `~/.claude/settings.json` (merge it into your existing `env` object if you have one):
 
