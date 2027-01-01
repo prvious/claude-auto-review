@@ -9,10 +9,19 @@ export const DEFAULT_MODEL = 'sonnet'
 export const selectedModel = (value: unknown) =>
   typeof value === 'string' && value.trim() ? value.trim() : DEFAULT_MODEL
 
-type Verdict = { decision: 'allow' | 'deny'; reason?: string }
+type Verdict = { decision: 'allow' | 'deny' | 'ask'; reason?: string }
+// A launcher delivers approvals to the native prompt handler. The engine's
+// original ask must survive until that handler sees the final tool input.
+type DeliverApproval = (fresh: () => boolean) => void | Promise<void>
+export type PrepareReview = (
+  call: { tool: string; input: unknown; tool_use_id?: string; agentId?: string; approver?: string },
+  native: { reason?: string },
+  engine: { mode?: string; version: string },
+  log: (message: string) => void,
+) => DeliverApproval | undefined
 type HistoryEntry = {
   tool: string
-  verdict: 'allow' | 'deny'
+  verdict: Verdict['decision']
   reason: string
   attempts: number
   kind: 'workspace' | 'assessment' | 'unavailable'
@@ -50,20 +59,36 @@ function hasCoreResult(
   })
 }
 
-function shouldReview(
-  e: { tool: string; tool_use_id?: string; ceiling?: unknown },
-  result: { decision: string; rule?: unknown; hook?: unknown; ceiling?: unknown },
-  next: { origin: { plugin: string; tier: string }; trace: readonly unknown[] },
-) {
-  return result.decision === 'ask' && result.rule === undefined && result.hook === undefined &&
-    result.ceiling !== 'ask' && e.ceiling !== 'ask' && !!e.tool_use_id &&
-    !['AskUserQuestion', 'ExitPlanMode'].includes(e.tool) &&
-    next.origin.plugin === 'engine' && next.origin.tier === 'core' &&
-    hasCoreResult(next.trace, 'tool.check', result => result?.decision === 'ask' &&
-      result.rule === undefined && result.hook === undefined && result.ceiling !== 'ask')
+function ordinaryAsk(result: Record<string, unknown> | undefined) {
+  return result?.decision === 'ask' && result.rule === undefined && result.hook === undefined &&
+    result.setting === undefined && result.plugin === undefined && result.ceiling === undefined
 }
 
-export const register: Register = (on, options) => {
+// The standalone plugin blocks an inconclusive review. A launcher can instead
+// preserve the original prompt. Safety denials remain final in either case.
+function needsHumanDecision({ assessment }: ReviewResult) {
+  if (assessment.explicitProhibition || assessment.maliciousUntrustedInstruction ||
+      assessment.risk === 'Critical') return false
+  return assessment.decisionCriticalUncertainty ||
+    (assessment.risk === 'High' && assessment.narrowlyScoped)
+}
+
+function shouldReview(
+  e: { tool: string; tool_use_id?: string; ceiling?: unknown; isCeilingUnread?: boolean },
+  result: Record<string, unknown>,
+  next: { origin: { plugin: string; tier: string }; trace: readonly unknown[] },
+) {
+  return ordinaryAsk(result) && e.ceiling === undefined && !e.isCeilingUnread && !!e.tool_use_id &&
+    !['AskUserQuestion', 'ExitPlanMode'].includes(e.tool) &&
+    next.origin.plugin === 'engine' && next.origin.tier === 'core' &&
+    hasCoreResult(next.trace, 'tool.check', ordinaryAsk)
+}
+
+export function registerReviewer(
+  on: Parameters<Register>[0],
+  options: Parameters<Register>[1],
+  prepare?: PrepareReview,
+) {
   const states = new Map<string, SessionState>()
   const attributions = new Set<Promise<void>>()
   let submission = 0
@@ -143,7 +168,14 @@ export const register: Register = (on, options) => {
     }
   })
 
-  on('prompt.attachment', async ($, e, next) => {
+  // A launcher reads engine.mode on each check. A mode change while awaiting the
+  // model invalidates that snapshot, even if the mode changes back again.
+  let modeRevision = 0
+  if (prepare) on('state.set', { plugin: 'engine', key: 'mode' }, (_$, e, next) => {
+    modeRevision += 1
+    return next(e)
+  })
+  else on('prompt.attachment', async ($, e, next) => {
     // ponytail: a failed lookup throws, so the host skips this hook, runs core and reports it.
     // A missed entry leaves Plan unenforced until the next reminder; a missed exit keeps it
     // enforced until Plan mode is entered and exited again. Track failures if this is observed.
@@ -179,6 +211,7 @@ export const register: Register = (on, options) => {
     let state: SessionState | undefined
     let expired = false
     const failures = attributionFailures
+    const initialMode = modeRevision
     let timer: Timer | undefined
     const budget: ReviewBudget = { deadline: 0, attempts: 0, evidenceRounds: 0 }
     try {
@@ -189,6 +222,18 @@ export const register: Register = (on, options) => {
         })
       })
       const decide = async (): Promise<Verdict> => {
+        let deliver: DeliverApproval | undefined
+        if (prepare) {
+          const { version } = await $.session.version()
+          const mode = await $.state.get({ plugin: 'engine', key: 'mode' })
+          deliver = prepare(e, downstream, { mode: mode.value, version }, text => $.ui.log(text))
+          if (!deliver) return { decision: 'ask' }
+        }
+        const approve = async (fresh: () => boolean): Promise<Verdict> => {
+          if (!deliver) return { decision: 'allow' }
+          await deliver(fresh)
+          return { decision: 'ask' }
+        }
         const sessionId = await $.session.id()
         state = stateFor(sessionId)
         const currentState = state
@@ -199,7 +244,7 @@ export const register: Register = (on, options) => {
         const previous = state.reviews.get(key)
         if (previous) {
           const verdict = await previous
-          if (expired || attributionFailures !== failures || next.signal.aborted || states.get(sessionId) !== currentState) {
+          if (expired || modeRevision !== initialMode || attributionFailures !== failures || next.signal.aborted || states.get(sessionId) !== currentState) {
             throw new ReviewFailure(next.signal.aborted ? 'cancelled' : 'stale',
               next.signal.aborted ? 'review-cancelled' : 'review-stale', budget.attempts, 'waiting review is no longer active')
           }
@@ -208,7 +253,8 @@ export const register: Register = (on, options) => {
 
         const run = async (): Promise<Verdict> => {
           budget.deadline = await $.clock.now() + DEADLINE_MS
-          const active = () => !expired && attributionFailures === failures && states.get(sessionId) === currentState && !next.signal.aborted
+          const active = () => !expired && modeRevision === initialMode && attributionFailures === failures &&
+            states.get(sessionId) === currentState && !next.signal.aborted
           while (active()) {
             await Promise.all([...attributions, ...currentState.admissions])
             const revision = currentState.revision
@@ -225,9 +271,10 @@ export const register: Register = (on, options) => {
               if (target && now < budget.deadline && fresh()) {
                 const [currentCwd, currentRoot] = await Promise.all([$.session.cwd(), $.session.root()])
                 if (!fresh() || currentCwd !== cwd || currentRoot !== root) continue
+                const verdict = await approve(fresh)
                 remember(currentState, { tool: e.tool, verdict: 'allow', kind: 'workspace',
                   reason: 'Verified workspace edit.', attempts: 0 })
-                return { decision: 'allow' }
+                return verdict
               }
             }
             bestEffortStatus($, 'approval reviewer checking')
@@ -280,11 +327,15 @@ export const register: Register = (on, options) => {
               }
             }
             const reason = sanitize(result.reason)
-            remember(currentState, { tool: e.tool, verdict: result.allow ? 'allow' : 'deny',
+            let verdict: Verdict
+            if (result.allow) verdict = await approve(fresh)
+            else if (prepare && needsHumanDecision(result)) verdict = { decision: 'ask' }
+            else verdict = { decision: 'deny', reason:
+              `${reason} This action was not run. Follow the stated safer alternative or ask the owner for the specific authorization needed; do not retry an equivalent action unless the owner authorizes it.` }
+            remember(currentState, { tool: e.tool, verdict: result.allow ? 'allow' : verdict.decision,
               kind: 'assessment', reason, attempts: result.attempts })
             bestEffortStatus($, 'approval reviewer active')
-            return result.allow ? { decision: 'allow' } : { decision: 'deny', reason:
-              `${reason} This action was not run. Follow the stated safer alternative or ask the owner for the specific authorization needed; do not retry an equivalent action unless the owner authorizes it.` }
+            return verdict
           }
           throw new ReviewFailure('stale', 'review-stale', budget.attempts, 'instructions kept changing during review')
         }
@@ -294,9 +345,16 @@ export const register: Register = (on, options) => {
           if (state.reviews.get(key) === pending) state.reviews.delete(key)
         }
       }
-      return await Promise.race([decide(), timeout])
+      const verdict = await Promise.race([decide(), timeout])
+      return verdict.decision === 'ask' ? downstream : verdict
     } catch (error) {
       const kind = error instanceof ReviewFailure ? error.kind : 'hook'
+      if (prepare) {
+        if (state) remember(state, { tool: e.tool, verdict: 'ask', kind: 'unavailable',
+          reason: `Review unavailable (${kind}). Native permissions apply.`, attempts: budget.attempts })
+        bestEffortStatus($, `approval reviewer active — last review unavailable (${kind})`)
+        return downstream
+      }
       const detail = error instanceof ReviewFailure ? error.message
         : `hook: ${error instanceof Error ? error.message : typeof error}`
       // Splitting is the remedy for an oversized request, so skip the generic "do not split" text.
@@ -312,8 +370,10 @@ export const register: Register = (on, options) => {
   }).catch(async ($, e, next) => {
     // Catch's next is replay-safe under the function-hook API; preserve the native boundary.
     const downstream = await next(e)
-    if (!shouldReview(e, downstream, next)) return downstream
+    if (prepare || !shouldReview(e, downstream, next)) return downstream
     bestEffortStatus($, 'approval reviewer active — last review unavailable (hook)')
     return { decision: 'deny', reason: unavailableReason('hook') }
   })
 }
+
+export const register: Register = (on, options) => registerReviewer(on, options)

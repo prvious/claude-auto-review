@@ -1,0 +1,16 @@
+{
+  "name": "@prvious/pclaude",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Claude Code launcher with request-scoped permission review for T3 Code and the terminal",
+  "repository": "github:prvious/claude-auto-review",
+  "packageManager": "bun@1.5.0",
+  "os": ["darwin", "linux"],
+  "scripts": {
+    "build": "bun wrapper/build.mjs",
+    "package": "bun wrapper/build.mjs --package",
+    "test": "bun test",
+    "smoke:t3": "bun run build && bun wrapper/smoke-t3.mjs"
+  }
+}

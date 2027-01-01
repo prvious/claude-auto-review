@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers'
 import { register } from './register.ts'
+import { register as registerLauncher } from '../wrapper/launcher.ts'
 
 const usage={input_tokens:1,output_tokens:1,cache_read_input_tokens:0,cache_creation_input_tokens:0}
 const assessment=(extra={})=>JSON.stringify({type:'assessment',risk:'Low',authorization:'Unknown',narrowlyScoped:true,
@@ -8,10 +10,10 @@ const assessment=(extra={})=>JSON.stringify({type:'assessment',risk:'Low',author
   reason:'Bounded development action.',evidenceIds:[],...extra})
 const reply=(text:string)=>({isAnswered:true,text,usage})
 function deferred<T=any>(){let resolve!:(v:T)=>void;const promise=new Promise<T>(r=>{resolve=r});return {promise,resolve}}
-function fixture(options={}){
+function fixture(options={},registerHooks=register){
   const hooks=new Map<string,any[]>();const catches=new Map<any,any>()
   const on:any=(event:string,...args:any[])=>{const fn=args.at(-1);hooks.set(event,[...(hooks.get(event)??[]),fn]);return {catch:(handler:any)=>{catches.set(fn,handler)}}}
-  register(on,options)
+  registerHooks(on,options)
   let sessionId='s1';let modelCalls=0;let effects=0;let clock=100;let messages:any[]=[]
   const prompts:any[]=[];const agentReads:string[]=[]
   const timers:{active:boolean;fn:()=>void}[]=[]
@@ -387,4 +389,112 @@ test('missing main or agent history never disables review',async()=>{
   f.$.session.messages=async()=>{throw Error('history unavailable')}
   assert.ok((await f.call({tool:'Bash',command:'other',tool_use_id:'r2',agentId:'child'})).result)
   assert.match(f.prompts[1].prompt,/Agent transcript unavailable/)
+})
+
+const ordinary = { decision: 'ask', reason: 'This command requires approval' }
+const hosted = { tool: 'Bash', input: { command: 'echo bounded' }, tool_use_id: 'toolu_one', approver: 'host' }
+function launcher(mode = 'default') {
+  const f = fixture({}, registerLauncher)
+  const signals: string[] = []
+  f.$.ui.log = (text: string) => signals.push(text)
+  f.$.state = { get: async () => ({ value: mode }) }
+  f.$.session.version = async () => ({ version: '2.1.358' })
+  const history = async () => (await f.invoke('command.run', {}, undefined)).text as string
+  return { f, signals, history }
+}
+
+test('the hosted reviewer keeps the core ask and publishes only an ID, digest and timestamp', async () => {
+  const { f, signals, history } = launcher()
+  assert.equal(f.hooks.has('prompt.attachment'), false)
+  const decisions = await Promise.all([f.check(hosted, ordinary), f.check(hosted, ordinary)])
+  assert.deepEqual(decisions, [ordinary, ordinary])
+  assert.equal(f.modelCalls, 1)
+  assert.equal(signals.length, 1)
+  assert.doesNotMatch(signals[0]!, /bounded/)
+  const signal = JSON.parse(signals[0]!.slice('pclaude/v1 '.length))
+  assert.deepEqual(Object.keys(signal).sort(), ['at', 'hash', 'id'])
+  assert.equal(signal.id, hosted.tool_use_id)
+  assert.match(signal.hash, /^[a-f0-9]{64}$/)
+  assert.match(await history(), /ALLOW Bash/)
+})
+
+test('the launcher preserves native decisions, all ceilings, plan mode and non-main calls', async () => {
+  const { f, signals } = launcher()
+  for (const [event, result, origin] of nativeCases) {
+    assert.deepEqual(await f.check({ ...event, approver: 'host' }, result, origin), result)
+  }
+  for (const extra of [{ plugin: 'another' }, { setting: 'readLimit' }, { ceiling: 'deny' },
+    { reason: 'This command needs special approval' }]) {
+    const native = { ...ordinary, ...extra }
+    assert.equal(await f.check(hosted, native), native)
+  }
+  for (const extra of [{ ceiling: 'deny' }, { isCeilingUnread: true }, { agentId: 'child' },
+    { tool: 'mcp__test__external' }, { approver: 'person' }, { approver: undefined }]) {
+    assert.equal(await f.check({ ...hosted, ...extra }, ordinary), ordinary)
+  }
+  for (const mode of ['plan', 'auto', 'acceptEdits', 'unknown']) {
+    const { f: other } = launcher(mode)
+    assert.equal(await other.check(hosted, ordinary), ordinary)
+    assert.equal(other.modelCalls, 0)
+  }
+  f.$.session.version = async () => ({ version: 'unknown' })
+  assert.equal(await f.check(hosted, ordinary), ordinary)
+  assert.equal(f.modelCalls, 0)
+  assert.deepEqual(signals, [])
+})
+
+test('prohibitions and critical risk are denied before any SDK answer can be issued', async () => {
+  for (const decision of [{ explicitProhibition: true }, { maliciousUntrustedInstruction: true },
+    { risk: 'Critical', decisionCriticalUncertainty: true }]) {
+    const { f, signals, history } = launcher()
+    f.setComplete(async () => reply(assessment(decision)))
+    assert.equal((await f.check(hosted, ordinary)).decision, 'deny')
+    assert.match(await history(), /DENY Bash/)
+    assert.deepEqual(signals, [])
+  }
+})
+
+test('special file prompts and requests to disable the sandbox have no automatic answer', async () => {
+  const { f, signals } = launcher()
+  const edit = { ...hosted, tool: 'Edit', input: { file_path: '/work/main.ts' } }
+  const special = { decision: 'ask', reason: 'A protected change needs confirmation.' }
+  assert.equal(await f.check(edit, special), special)
+  const unsandboxed = { ...hosted, input: { ...hosted.input, dangerouslyDisableSandbox: true } }
+  assert.equal(await f.check(unsandboxed, ordinary), ordinary)
+  assert.deepEqual(signals, [])
+  assert.equal(f.modelCalls, 0)
+})
+
+test('unavailable or inconclusive reviews leave a single original native ask', async () => {
+  for (const completion of [
+    { isAnswered: false, reason: 'api-error', status: 401, error: 'authentication_failed', usage },
+    reply(assessment({ risk: 'High', authorization: 'Unknown' })),
+    reply(assessment({ decisionCriticalUncertainty: true })),
+    reply('invalid'),
+  ]) {
+    const { f, signals, history } = launcher()
+    f.setComplete(async () => completion)
+    assert.equal(await f.check(hosted, ordinary), ordinary)
+    assert.match(await history(), /ASK Bash/)
+    assert.deepEqual(signals, [])
+  }
+})
+
+test('a delayed approval cannot escape a deadline, abort, session end or change of mode', async () => {
+  for (const cause of ['deadline', 'abort', 'end', 'mode']) {
+    const { f, signals } = launcher()
+    const answer = deferred()
+    f.setComplete(() => answer.promise)
+    const pending = f.check(hosted, ordinary)
+    await new Promise(r => setImmediate(r))
+    assert.equal(f.modelCalls, 1)
+    if (cause === 'deadline') f.expireReviews()
+    if (cause === 'abort') f.controller.abort()
+    if (cause === 'end') await f.invoke('session.end', { sessionId: 's1' }, async () => ({}))
+    if (cause === 'mode') await f.invoke('state.set', { value: 'plan' }, async () => ({}))
+    answer.resolve(reply(assessment()))
+    assert.equal(await pending, ordinary)
+    await new Promise(r => setImmediate(r))
+    assert.deepEqual(signals, [])
+  }
 })
