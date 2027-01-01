@@ -2,6 +2,8 @@
 
 Reviews pending Claude Code tool permissions with your signed-in Claude model. It respects existing allow and deny rules and does not save new permission rules.
 
+**Using T3 Code or Claude Code 2.1.358?** [Install the standalone `pclaude` executable](WRAPPER.md) to use permission review in T3 or the native terminal. It runs without Node.js, npm or Bun. Keep your existing signed-in Claude Code installation. The plugin-only setup below can still prompt on a Team login after the reviewer records ALLOW.
+
 ## Install
 
 Requires Claude Code 2.1.292 or newer, function-hook support, and access to the reviewer model (Sonnet unless you set the plugin's `model` option). Add this to `~/.claude/settings.json` (merge it into your existing `env` object if you have one):
@@ -43,6 +45,8 @@ A safety denial requests an explanation of the effect and the safer alternative 
 The next request can be reviewed normally. There is no startup model ping, permanent failure flag, or stored-session database. Status display failures do not change a decision. `/approval-history` shows the last 20 decisions for the current session and is cleared when the session ends.
 
 ## Verify changes
+
+Run `bun test` to build the standalone executable and test both the launcher and reviewer. To verify the plugin on its own, use the original commands below.
 
 ```sh
 node --experimental-strip-types --test hooks/*.node-test.ts

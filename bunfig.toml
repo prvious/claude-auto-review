@@ -1,0 +1,4 @@
+[test]
+# Claude runs hooks/register.test.ts in its own mod runtime.
+root = "wrapper"
+preload = ["./wrapper/build.mjs"]
