@@ -1,6 +1,6 @@
 #!/bin/sh
-# Keep the invocation last so a partial download cannot start installation.
-install_pclaude() {
+# Parse the whole group before running anything from a piped download.
+{
   set -eu
 
   os=$(uname -s)
@@ -42,19 +42,14 @@ install_pclaude() {
     exit 1
   fi
 
-  # Write only the expected member, ignoring paths and permissions in the archive.
-  tar -xzOf "$archive" pclaude > pclaude.new
-  test -s pclaude.new
-  chmod 755 pclaude.new
+  tar -xzf "$archive" pclaude
   if [ "$os" = Darwin ]; then
-    codesign --verify --strict pclaude.new
+    codesign --verify --strict pclaude
   fi
-  mv -f pclaude.new "$bin/pclaude"
+  mv -f pclaude "$bin/pclaude"
   echo "Installed $bin/pclaude"
   case ":${PATH:-}:" in
     *":$bin:"*) ;;
     *) echo 'To run pclaude by name, add ~/.local/bin to your PATH.' ;;
   esac
 }
-
-install_pclaude
