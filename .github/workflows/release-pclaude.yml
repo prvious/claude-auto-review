@@ -1,0 +1,125 @@
+name: Release pclaude
+
+on:
+  push:
+    tags: ['pclaude-v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release-pclaude.yml
+      - .claude-plugin/plugin.json
+      - bunfig.toml
+      - hooks/**
+      - package.json
+      - wrapper/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.deleted != true
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # Bun AOT compiles for the OS and CPU of the machine running it.
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64, runner: macos-15-intel }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: linux-x64, runner: ubuntu-24.04 }
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check release tag
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version=$(jq -er .version package.json)
+          if [[ "$GITHUB_REF_NAME" != "pclaude-v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Expected a version tag matching package.json (pclaude-v$version)"
+            exit 1
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - name: Test and package
+        shell: bash
+        run: |
+          test "$(bun -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          bun test
+          bun run package
+      - name: Verify the archive and run the extracted executable
+        shell: bash
+        working-directory: dist
+        run: |
+          archive="pclaude-$TARGET.tar.gz"
+          if [[ "$TARGET" == darwin-* ]]; then
+            shasum -a 256 -c "$archive.sha256"
+          else
+            sha256sum -c "$archive.sha256"
+          fi
+          test "$(tar -tzf "$archive")" = pclaude
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "$archive" -C "$tmp"
+          cmp pclaude "$tmp/pclaude"
+          if [[ "$TARGET" == darwin-* ]]; then
+            codesign --verify --strict "$tmp/pclaude"
+            codesign --display --verbose "$tmp/pclaude" 2>&1 | grep -Fx 'Signature=adhoc'
+          fi
+          cat > "$tmp/claude" <<'SH'
+          #!/bin/sh
+          echo "test Claude $1"
+          SH
+          chmod +x "$tmp/claude"
+          test "$(PATH="$tmp" "$tmp/pclaude" --version)" = 'test Claude --version'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pclaude-${{ matrix.target }}
+          path: |
+            dist/pclaude-${{ matrix.target }}.tar.gz
+            dist/pclaude-${{ matrix.target }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pclaude-*
+          merge-multiple: true
+          path: dist
+      - name: Publish all four verified packages
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=()
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            archive="pclaude-$target.tar.gz"
+            sha256sum "$archive" | cmp - "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
+          tag="$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
+          flags=()
+          if [[ "${tag#pclaude-v}" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "pclaude ${tag#pclaude-}" --generate-notes \
+            --notes "[Installation instructions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/WRAPPER.md). macOS builds are signed ad hoc and have not been notarized." \
+            "${flags[@]}" "${assets[@]}"

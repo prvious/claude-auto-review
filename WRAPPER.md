@@ -2,26 +2,34 @@
 
 Run Claude Code with automatic permission review in T3's built-in Claude provider or the native terminal. Keep your signed-in native Claude Code installation. The launcher is one executable and runs without Node.js, npm, Bun, a repository checkout or a separate plugin install.
 
-## Install on Apple Silicon
+## Install
 
-The current prototype targets macOS arm64 and Claude Code **2.1.358**. If you have the executable, copy it into a directory on your PATH.
+Use the signed-in native Claude Code **2.1.358**. Download the archive for your machine and the matching `.sha256` file from [GitHub Releases](https://github.com/prvious/claude-auto-review/releases). If no releases are available yet, [build from source](#build-and-test-from-source).
+
+| System | Archive |
+| --- | --- |
+| macOS on Apple Silicon | `pclaude-darwin-arm64.tar.gz` |
+| macOS on Intel | `pclaude-darwin-x64.tar.gz` |
+| Linux on ARM64 | `pclaude-linux-arm64.tar.gz` |
+| Linux on x86-64 | `pclaude-linux-x64.tar.gz` |
+
+Both macOS builds have an **ad hoc signature**. They have no Apple Developer ID or notarization, so [Gatekeeper may warn or block the first launch](https://support.apple.com/en-us/102445). The checksum lets you compare the download with the release asset. It does not establish the publisher's identity.
+
+In the download directory, set `archive` to the filename from the table and run the following commands.
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-install -m 755 ./pclaude "$HOME/.local/bin/pclaude"
-"$HOME/.local/bin/pclaude" --version
-```
-
-If you received the archive and checksum instead, run these commands together in their download directory.
-
-```sh
-shasum -a 256 -c pclaude-darwin-arm64.tar.gz.sha256 &&
+archive=pclaude-darwin-arm64.tar.gz
+if [ "$(uname -s)" = Darwin ]; then
+  shasum -a 256 -c "$archive.sha256"
+else
+  sha256sum -c "$archive.sha256"
+fi &&
   mkdir -p "$HOME/.local/bin" &&
-  tar -xzf pclaude-darwin-arm64.tar.gz -C "$HOME/.local/bin" pclaude &&
+  tar -xzf "$archive" -C "$HOME/.local/bin" pclaude &&
   "$HOME/.local/bin/pclaude" --version
 ```
 
-The version is Claude's. Set `PCLAUDE_CLAUDE` to the absolute path of the real Claude executable if it is missing from PATH. Keep the original `claude` command in place. The local build has an ad hoc macOS signature. It has not been notarized or published.
+The version is Claude's. Set `PCLAUDE_CLAUDE` to the absolute path of the real Claude executable if it is missing from PATH. Keep the original `claude` command in place.
 
 ## Use it
 
@@ -74,8 +82,24 @@ claude plugin test .
 bun run package
 ```
 
-`dist/pclaude` is the file to copy. The repository's `./pclaude` is a convenience symlink. The packaging command uses system `tar` and writes a single-file archive and a SHA-256 checksum in `dist/`. Build separately on each target platform. Only macOS arm64 has been verified. Apple’s `codesign --verify --strict` accepted this build. Xcode's `strings` utility rejected the AOT binary's Mach-O segment names.
+`dist/pclaude` is the file to copy. The repository's `./pclaude` is a convenience symlink. On macOS the build signs the binary ad hoc and verifies it with `codesign --verify --strict`. Xcode’s `strings` utility rejects the AOT binary's Mach-O segment names. The packaging command uses system `tar` and writes a single-file archive and a SHA-256 checksum in `dist/`. Build separately on each target platform. The four targets have offline coverage. Live Claude and T3 integration was tested on macOS arm64.
 
 `bun test` rebuilds the executable and runs the offline suite. It checks the reviewer, framed protocol, signal forwarding and a copied executable in a pseudo-terminal with only a fake Claude on PATH. `claude plugin test .` runs the mod test that requires Claude's own runtime.
 
 For the optional live provider test, open the pinned T3 Nightly build and run `bun run smoke:t3`. Set `T3_APP` to a different macOS app path or `PCLAUDE_TEST_BIN` to an installed launcher if needed. This consumes Claude usage and creates ordinary Claude transcripts. The harness uses disposable directories, no saved T3 threads and no provider changes. The denial case redirects a test append to a second, expressly prohibited disposable filename. The harness declines every approval it receives and checks actual files and follow-up turns.
+
+## Publish a release
+
+The [Release pclaude workflow](.github/workflows/release-pclaude.yml) uses the launcher version in [package.json](package.json). The Claude marketplace plugin has its own version. For the first release, after the workflow is on `main`, tag the merged commit.
+
+```sh
+git fetch origin main &&
+  git tag pclaude-v0.1.0 FETCH_HEAD &&
+  git push origin refs/tags/pclaude-v0.1.0
+```
+
+For subsequent releases, merge a version bump in `package.json` and use the matching tag. A tag like `pclaude-v0.2.0-rc.1` publishes a GitHub prerelease when the package version is `0.2.0-rc.1`.
+
+GitHub Actions builds on native macOS and Linux runners for arm64 and x64. Each runner runs the offline suite, verifies the package and starts the extracted executable with a stand-in Claude. Publication requires all four builds and all four checksum files to pass. Only the publish job gets write access, using GitHub's built-in token. No Apple account, Claude credentials or additional repository secrets are needed.
+
+To test without publishing, use **Actions → Release pclaude → Run workflow**. Pull requests that change the build or reviewer also run the checks. Only a matching tag push publishes a release.
